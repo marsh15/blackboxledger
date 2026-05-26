@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: blackbox
+      POSTGRES_PASSWORD: blackbox
+      POSTGRES_DB: blackboxledger
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U blackbox -d blackboxledger"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: ./backend
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://blackbox:blackbox@postgres:5432/blackboxledger
+      REDIS_URL: redis://redis:6379/0
+      DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-openrouter}
+      OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openrouter/free}
+      ALLOW_MOCK_LLM: ${ALLOW_MOCK_LLM:-true}
+      INGESTION_URL: http://backend:8000/api/v1/ingest/inference-log
+      INGESTION_API_KEY: ${INGESTION_API_KEY:-local-ingestion-key}
+      REDIS_INGESTION_STREAM: ${REDIS_INGESTION_STREAM:-blackbox:inference_logs}
+      REDIS_INGESTION_GROUP: ${REDIS_INGESTION_GROUP:-blackbox:ingestion_workers}
+      REDIS_INGESTION_DEAD_LETTER_STREAM: ${REDIS_INGESTION_DEAD_LETTER_STREAM:-blackbox:inference_logs:dead_letter}
+      BACKEND_CORS_ORIGINS: '["http://localhost:3000","http://127.0.0.1:3000"]'
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: ./backend
+    command: python -m app.workers.ingestion_worker
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://blackbox:blackbox@postgres:5432/blackboxledger
+      REDIS_URL: redis://redis:6379/0
+      REDIS_INGESTION_STREAM: ${REDIS_INGESTION_STREAM:-blackbox:inference_logs}
+      REDIS_INGESTION_GROUP: ${REDIS_INGESTION_GROUP:-blackbox:ingestion_workers}
+      REDIS_INGESTION_DEAD_LETTER_STREAM: ${REDIS_INGESTION_DEAD_LETTER_STREAM:-blackbox:inference_logs:dead_letter}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        BACKEND_INTERNAL_URL: http://backend:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
